@@ -58,6 +58,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
         super();
         this._model = baseModel;
         this._projections = [];
+        this._index = null;
         var self = this;
         this._listener = {
             onChanged: function(e) {
@@ -105,6 +106,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
         } else {
             projection._model = text;
         }
+        this._measureProjection(projection);
         var eventStart = this.mapOffset(projection.start, true);
         var removedCharCount = projection.end - projection.start;
         var removedLineCount = projection._lineCount;
@@ -123,6 +125,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
         this.onChanging(modelChangingEvent);
         var index = this._binarySearch(projections, projection.start);
         projections.splice(index, 0, projection);
+        this._index = null;
         var modelChangedEvent = {
             type: "Changed", //$NON-NLS-0$
             start: eventStart,
@@ -164,26 +167,87 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
      * @return {Number} The mapped offset
      */
     mapOffset(offset, baseOffset) {
-        var projections = this._projections, delta = 0, i, projection;
+        var projections = this._projections, index = this._getIndex(), i, projection;
         if (baseOffset) {
-            for (i = 0; i < projections.length; i++) {
-                projection = projections[i];
-                if (projection.start > offset) { break; }
-                if (projection.end > offset) { return -1; }
-                delta += projection._model.getCharCount() - (projection.end - projection.start);
-            }
-            return offset + delta;
+            i = this._countUpTo(index.starts, offset);
+            if (i > 0 && projections[i - 1].end > offset) { return -1; }
+            return offset + index.charDeltas[i];
         }
-        for (i = 0; i < projections.length; i++) {
-            projection = projections[i];
-            if (projection.start > offset - delta) { break; }
-            var charCount = projection._model.getCharCount();
-            if (projection.start + charCount > offset - delta) {
+        i = this._countUpTo(index.viewStarts, offset);
+        if (i > 0) {
+            projection = projections[i - 1];
+            if (index.viewStarts[i - 1] + projection._model.getCharCount() > offset) {
                 return -1;
             }
-            delta += charCount - (projection.end - projection.start);
         }
-        return offset - delta;
+        return offset - index.charDeltas[i];
+    }
+
+    /**
+     * The sums the queries of the model need, made once for all projections and dropped when a projection or the
+     * base model changes. Without them every query walks all projections, and a model with thousands of
+     * projections spends its time there.
+     * <p>
+     * For the projection <code>i</code>: <code>charDeltas[i]</code> and <code>lineDeltas[i]</code> are how much the
+     * projections before it changed the char count and the line count, <code>starts[i]</code> is its start in the base
+     * model and <code>viewStarts[i]</code> is its start in this model. The deltas have one more entry, for all projections.
+     *
+     * @ignore
+     */
+    _getIndex() {
+        var index = this._index;
+        if (index) { return index; }
+        var projections = this._projections, length = projections.length;
+        var charDeltas = new Array(length + 1), lineDeltas = new Array(length + 1);
+        var starts = new Array(length), viewStarts = new Array(length);
+        var charDelta = 0, lineDelta = 0;
+        for (var i = 0; i < length; i++) {
+            var projection = projections[i];
+            charDeltas[i] = charDelta;
+            lineDeltas[i] = lineDelta;
+            starts[i] = projection.start;
+            viewStarts[i] = projection.start + charDelta;
+            charDelta += projection._charCount - (projection.end - projection.start);
+            lineDelta += projection._modelLineCount - 1 - projection._lineCount;
+        }
+        charDeltas[length] = charDelta;
+        lineDeltas[length] = lineDelta;
+        index = this._index = {
+            charDeltas: charDeltas,
+            lineDeltas: lineDeltas,
+            starts: starts,
+            viewStarts: viewStarts
+        };
+        return index;
+    }
+
+    /**
+     * Keeps the size of the text of the projection, the index is made from the sizes of all projections on every
+     * change of them. The sizes are taken again when the text of the projection is changed.
+     *
+     * @ignore
+     */
+    _measureProjection(projection) {
+        projection._charCount = projection._model.getCharCount();
+        projection._modelLineCount = projection._model.getLineCount();
+    }
+
+    /**
+     * Returns how many leading values of the sorted array are not greater than the given value.
+     *
+     * @ignore
+     */
+    _countUpTo(array, value) {
+        var low = 0, high = array.length;
+        while (low < high) {
+            var middle = (low + high) >>> 1;
+            if (array[middle] > value) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        return low;
     }
 
     /**
@@ -232,6 +296,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
                 this.onChanging(modelChangingEvent);
             }
             this._projections.splice(i, 1);
+            this._index = null;
             if (!noEvents) {
                 var modelChangedEvent = {
                     type: "Changed", //$NON-NLS-0$
@@ -265,12 +330,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
      * @see orion.editor.TextModel#getCharCount
      */
     getCharCount() {
-        var count = this._model.getCharCount(), projections = this._projections;
-        for (var i = 0; i < projections.length; i++) {
-            var projection = projections[i];
-            count += projection._model.getCharCount() - (projection.end - projection.start);
-        }
-        return count;
+        return this._model.getCharCount() + this._getIndex().charDeltas[this._projections.length];
     }
 
     /**
@@ -320,35 +380,24 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
      * @see orion.editor.TextModel#getLineAtOffset
      */
     getLineAtOffset(offset) {
-        var model = this._model, projections = this._projections;
-        var delta = 0, lineDelta = 0;
-        for (var i = 0; i < projections.length; i++) {
-            var projection = projections[i];
-            if (projection.start > offset - delta) { break; }
-            var charCount = projection._model.getCharCount();
-            if (projection.start + charCount > offset - delta) {
-                var projectionOffset = offset - (projection.start + delta);
-                lineDelta += projection._model.getLineAtOffset(projectionOffset);
-                delta += projectionOffset;
-                break;
+        var model = this._model, projections = this._projections, index = this._getIndex();
+        var i = this._countUpTo(index.viewStarts, offset);
+        if (i > 0) {
+            var projection = projections[i - 1];
+            var projectionOffset = offset - index.viewStarts[i - 1];
+            if (projection._model.getCharCount() > projectionOffset) {
+                return model.getLineAtOffset(projection.start)
+                    + index.lineDeltas[i - 1] + projection._model.getLineAtOffset(projectionOffset);
             }
-            lineDelta += projection._model.getLineCount() - 1 - projection._lineCount;
-            delta += charCount - (projection.end - projection.start);
         }
-        return model.getLineAtOffset(offset - delta) + lineDelta;
+        return model.getLineAtOffset(offset - index.charDeltas[i]) + index.lineDeltas[i];
     }
 
     /**
      * @see orion.editor.TextModel#getLineCount
      */
     getLineCount() {
-        var model = this._model, projections = this._projections;
-        var count = model.getLineCount();
-        for (var i = 0; i < projections.length; i++) {
-            var projection = projections[i];
-            count += projection._model.getLineCount() - 1 - projection._lineCount;
-        }
-        return count;
+        return this._model.getLineCount() + this._getIndex().lineDeltas[this._projections.length];
     }
 
     /**
@@ -451,6 +500,8 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
 
     /** @ignore */
     _onChanged(modelChangedEvent) {
+        // the base model is changed already, the projections are moved below
+        this._index = null;
         var change = this._change;
         var start = change.baseStart, end = change.baseEnd, i;
         var projection, projections = this._projections;
@@ -473,6 +524,7 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
             projection._lineIndex = model.getLineAtOffset(projection.start);
         }
         var removed = projections.splice(rangeStart, rangeEnd - rangeStart);
+        this._index = null;
         for (i = 0; i < removed.length; i++) {
             if (removed[i].annotation) {
                 removed[i].annotation._expand();
@@ -603,18 +655,23 @@ class ProjectionTextModel extends mEventTarget.EventTarget {
         if (startProjection && endProjection && startProjection.projection === endProjection.projection) {
             //TODO events - special case - change is completely inside of a projection
             projection._model.setText(this._change.text, startProjection.start, endProjection.end);
+            this._measureProjection(projection);
+            this._index = null;
         } else {
             this._model.setText(this._change.text, mapStart, mapEnd);
             if (startProjection) {
                 projection = startProjection.projection;
                 projection._model.setText("", startProjection.start);
+                this._measureProjection(projection);
             }
             if (endProjection) {
                 projection = endProjection.projection;
                 projection._model.setText("", 0, endProjection.end);
+                this._measureProjection(projection);
                 projection.start = projection.end;
                 projection._lineCount = 0;
             }
+            this._index = null;
         }
         this._change = undefined;
     }
